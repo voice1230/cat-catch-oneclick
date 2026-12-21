@@ -9,6 +9,7 @@
   const buttons = new Map();
   let enabled = false;          // 默认不开启，需左上角开关手动打开
   let toggleEl = null;
+  let lockedHasVideo = false;   // 一旦检测到视频就锁定：开关不再因后续扫描漏检而隐藏
   let raf = 0, lastTick = 0, scanTimer = 0;
 
   // ---------------- 工具 ----------------
@@ -94,11 +95,13 @@
   const VIDEO_ATTRS = ['href', 'src', 'data-src', 'data-url', 'data-video', 'data-media', 'data-source', 'poster'];
   function hasVideoSignal(videoList) {
     if (videoList && videoList.length > 0) return true;
+    // 0) 曾经检测到过 → 锁定常驻，后续扫描漏检也不隐藏
+    if (lockedHasVideo) return true;
     // 1) <source> 标签里的视频地址
     try {
       const sources = document.querySelectorAll('source[src]');
       for (const s of sources) {
-        if (isVideoUrl(s.getAttribute('src'))) return true;
+        if (isVideoUrl(s.getAttribute('src'))) { lockedHasVideo = true; return true; }
       }
     } catch (_) {}
     // 2) 元素常见属性里的视频直链
@@ -110,14 +113,25 @@
         for (const attr of VIDEO_ATTRS) {
           let v = null;
           try { v = el.getAttribute(attr); } catch (_) { continue; }
-          if (v && isVideoUrl(v)) return true;
+          if (v && isVideoUrl(v)) { lockedHasVideo = true; return true; }
         }
       }
     } catch (_) {}
-    // 3) 页面内嵌脚本/JSON 里的视频地址（只采样前 200KB，避免大页面卡顿）
+    // 3) 播放器/视频容器（封面卡片常见：class/id 含 video/player/play 且有实际尺寸）
+    try {
+      const holders = document.querySelectorAll(
+        '[class*="video" i], [id*="video" i], [class*="player" i], [id*="player" i], ' +
+        '[class*="jwplayer" i], [class*="dplayer" i], [class*="prism" i], .vjs-video'
+      );
+      for (const el of holders) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= 120 && r.height >= 80) { lockedHasVideo = true; return true; }
+      }
+    } catch (_) {}
+    // 4) 页面内嵌脚本/JSON 里的视频地址（只采样前 200KB，避免大页面卡顿）
     try {
       const html = document.body ? document.body.innerHTML.slice(0, 200000) : '';
-      if (VIDEO_EXT.test(html)) return true;
+      if (VIDEO_EXT.test(html)) { lockedHasVideo = true; return true; }
     } catch (_) {}
     return false;
   }
@@ -254,7 +268,7 @@
   function updateToggleUI() {
     if (!toggleEl) return;
     toggleEl.textContent = enabled ? '⬇' : '⇩';
-    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v5';
+    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v6';
     toggleEl.style.background = enabled ? '#ff5a5f' : 'rgba(60,60,64,.72)';
     toggleEl.style.opacity = enabled ? '1' : '.7';
   }
@@ -296,7 +310,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = BTN_LABEL;
-    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v5';
+    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v6';
     btn.style.cssText =
       'position:fixed;z-index:2147483647;background:#ff5a5f;color:#fff;border:none;' +
       'border-radius:6px;padding:4px 8px;font:12px/1.4 system-ui,sans-serif;' +
@@ -362,17 +376,33 @@
     buttons.forEach((btn, v) => {
       if (!v.isConnected) { btn.remove(); buttons.delete(v); }
     });
-    // 左上角总开关：检测到视频（含未播放的视频线索）就显示，否则隐藏
+    // 左上角总开关：一旦确认页面有视频就锁定常驻，后续漏检不再隐藏
+    if (list.length > 0) lockedHasVideo = true;
     if (hasVideoSignal(list)) {
       ensureToggle();
       toggleEl.style.display = 'block';
     } else if (toggleEl) {
       toggleEl.style.display = 'none';
-      // 没有视频时自动关闭，避免下次有视频时残留开启状态
-      if (enabled) { enabled = false; updateToggleUI(); }
+      // 未确认有视频时才复位开启状态；锁定后不再复位
+      if (!lockedHasVideo && enabled) { enabled = false; updateToggleUI(); }
     }
     place();
     ensureLoop();
+  }
+
+  // 用猫抓的捕获结果做二次确认：DOM 检测不到但猫抓抓到视频时，也锁定显示开关
+  function confirmByCaught() {
+    if (lockedHasVideo) return;
+    getCaughtList().then((list) => {
+      const has = (list || []).some((it) => {
+        const u = it && (it.url || it.src || '');
+        return u && !/^blob:/i.test(u) && isVideoUrl(u);
+      });
+      if (has) {
+        lockedHasVideo = true;
+        if (toggleEl) toggleEl.style.display = 'block';
+      }
+    });
   }
 
   function scheduleScan() {
@@ -385,7 +415,8 @@
     const obs = new MutationObserver(scheduleScan);
     obs.observe(document.documentElement || document.body, { childList: true, subtree: true });
     scan(true);
-    setInterval(() => scan(true), 2000);
+    confirmByCaught();
+    setInterval(() => { scan(true); confirmByCaught(); }, 2000);
   }
 
   if (document.readyState === 'loading') {
