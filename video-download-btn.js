@@ -7,7 +7,8 @@
   const CFG = { saveAs: true, offset: 8, throttle: 120 };
   const DL_TYPE = 'CATCATCH_DL';
   const buttons = new Map();
-  let enabled = true;
+  let enabled = false;          // 默认不开启，需左上角开关手动打开
+  let toggleEl = null;
   let raf = 0, lastTick = 0, scanTimer = 0;
 
   // ---------------- 工具 ----------------
@@ -214,6 +215,41 @@
     }
   }
 
+  // ---------------- 左上角总开关（默认关闭，检测到视频才显示） ----------------
+  function updateToggleUI() {
+    if (!toggleEl) return;
+    toggleEl.textContent = enabled ? '⬇' : '⇩';
+    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）';
+    toggleEl.style.background = enabled ? '#ff5a5f' : 'rgba(60,60,64,.72)';
+    toggleEl.style.opacity = enabled ? '1' : '.7';
+  }
+
+  function ensureToggle() {
+    if (toggleEl) return;
+    toggleEl = document.createElement('button');
+    toggleEl.type = 'button';
+    toggleEl.style.cssText =
+      'position:fixed;left:8px;top:8px;z-index:2147483646;' +
+      'width:30px;height:30px;padding:0;border-radius:8px;' +
+      'border:1px solid rgba(255,255,255,.35);color:#fff;' +
+      'font:15px/28px system-ui,sans-serif;text-align:center;' +
+      'cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);' +
+      'display:none;user-select:none';
+    const stop = (e) => e.stopPropagation();
+    ['mousedown', 'pointerdown', 'click', 'dblclick', 'contextmenu', 'wheel']
+      .forEach((t) => toggleEl.addEventListener(t, stop, true));
+    toggleEl.onclick = function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      enabled = !enabled;
+      updateToggleUI();
+      place();
+      toast(enabled ? '一键下载已开启' : '一键下载已关闭', 1600);
+    };
+    updateToggleUI();
+    (document.body || document.documentElement).appendChild(toggleEl);
+  }
+
   // ---------------- 按钮 ----------------
   const BTN_LABEL = '下载';
 
@@ -227,7 +263,6 @@
       'border-radius:6px;padding:4px 8px;font:12px/1.4 system-ui,sans-serif;' +
       'cursor:pointer;opacity:.85;box-shadow:0 2px 8px rgba(0,0,0,.3);display:none;' +
       'user-select:none';
-    if (!enabled) btn.style.visibility = 'hidden';
     btn.addEventListener('mouseenter', () => { btn.style.opacity = '1'; });
     btn.addEventListener('mouseleave', () => { btn.style.opacity = '.85'; });
     // 只拦按下，避免触发视频拖拽/选中；click 用 onclick 直接绑，最稳
@@ -288,6 +323,15 @@
     buttons.forEach((btn, v) => {
       if (!v.isConnected) { btn.remove(); buttons.delete(v); }
     });
+    // 左上角总开关：仅当页面检测到 video 时显示，否则隐藏
+    if (list.length > 0) {
+      ensureToggle();
+      toggleEl.style.display = 'block';
+    } else if (toggleEl) {
+      toggleEl.style.display = 'none';
+      // 没有视频时自动关闭，避免下次有视频时残留开启状态
+      if (enabled) { enabled = false; updateToggleUI(); }
+    }
     place();
     ensureLoop();
   }
