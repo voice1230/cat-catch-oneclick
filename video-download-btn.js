@@ -219,7 +219,7 @@
   function updateToggleUI() {
     if (!toggleEl) return;
     toggleEl.textContent = enabled ? '⬇' : '⇩';
-    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）';
+    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v4';
     toggleEl.style.background = enabled ? '#ff5a5f' : 'rgba(60,60,64,.72)';
     toggleEl.style.opacity = enabled ? '1' : '.7';
   }
@@ -235,17 +235,21 @@
       'font:15px/28px system-ui,sans-serif;text-align:center;' +
       'cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);' +
       'display:none;user-select:none';
-    const stop = (e) => e.stopPropagation();
-    ['mousedown', 'pointerdown', 'click', 'dblclick', 'contextmenu', 'wheel']
-      .forEach((t) => toggleEl.addEventListener(t, stop, true));
-    toggleEl.onclick = function (e) {
+    // 只拦按下，避免触发页面拖拽/选中。
+    // click 不在按钮自身拦截，改由 document 捕获阶段统一处理（最早拿到事件，
+    // 不会被页面复杂的事件代理层抢先 stop 掉导致"点了没反应"）。
+    ['mousedown', 'pointerdown'].forEach((t) => {
+      toggleEl.addEventListener(t, (e) => e.stopPropagation(), true);
+    });
+    document.addEventListener('click', function (e) {
+      if (!toggleEl || e.target !== toggleEl) return;
       e.preventDefault();
       e.stopPropagation();
       enabled = !enabled;
       updateToggleUI();
       place();
-      toast(enabled ? '一键下载已开启' : '一键下载已关闭', 1600);
-    };
+      toast(enabled ? '一键下载已开启' : '一键下载已关闭', 1800);
+    }, true);
     updateToggleUI();
     (document.body || document.documentElement).appendChild(toggleEl);
   }
@@ -257,7 +261,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = BTN_LABEL;
-    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v3';
+    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v4';
     btn.style.cssText =
       'position:fixed;z-index:2147483647;background:#ff5a5f;color:#fff;border:none;' +
       'border-radius:6px;padding:4px 8px;font:12px/1.4 system-ui,sans-serif;' +
