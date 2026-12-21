@@ -1,12 +1,13 @@
 // 猫抓合并版：视频旁下载按钮（content script）
-// 核心思路：优先直接下载「猫抓已经抓到的真实资源地址」，绕开 video.src 的 blob 问题；
-// 直链下载统一交给 background 的 chrome.downloads（content script 里没有该 API）。
+// 核心：按钮钉在「视频卡片容器」上，不随 hover 时才出现的 <video> 元素消失而消失。
+// video 出现时缓存该卡片的真实地址；点击优先用缓存直链，再退回猫抓捕获资源。
+// 下载统一交给 background 的 chrome.downloads（content script 里没有该 API）。
 (function () {
   'use strict';
 
   const CFG = { saveAs: true, offset: 8, throttle: 120 };
   const DL_TYPE = 'CATCATCH_DL';
-  const buttons = new Map();
+  const anchors = new Map();    // 卡片锚点 -> { btn, urls:Set<string> }
   let enabled = false;          // 默认不开启，需左上角开关手动打开
   let toggleEl = null;
   let lockedHasVideo = false;   // 一旦检测到视频就锁定：开关不再因后续扫描漏检而隐藏
@@ -18,7 +19,6 @@
       .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
       .slice(0, 120) || 'video.mp4';
   }
-
   function nameFromUrl(url) {
     try {
       const u = new URL(url, location.href);
@@ -28,7 +28,6 @@
       return 'video.mp4';
     }
   }
-
   let toastEl, toastTimer;
   function toast(msg, ms) {
     if (!toastEl) {
@@ -45,7 +44,6 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, ms || 3200);
   }
-
   function fallback(url, name) {
     const a = document.createElement('a');
     a.href = url;
@@ -58,7 +56,7 @@
     setTimeout(() => a.remove(), 1000);
   }
 
-  // ---------------- 从被点击的 video 元素上提取真实地址线索 ----------------
+  // ---------------- 视频地址识别 ----------------
   const VIDEO_EXT = /\.(mp4|webm|mkv|flv|mov|m4v|ts|m3u8|mpd)(\?|#|$)/i;
   function isVideoUrl(u) {
     if (!u) return false;
@@ -71,11 +69,9 @@
       u = String(u).trim();
       if (/^https?:/i.test(u) && isVideoUrl(u)) out.push(u);
     };
-    // 1) video 自身
     try { add(video.currentSrc); } catch (_) {}
     try { add(video.getAttribute('src')); } catch (_) {}
     try { video.querySelectorAll('source[src]').forEach((s) => add(s.getAttribute('src'))); } catch (_) {}
-    // 2) 元素及祖先上的 data-* 属性（很多站点把真实地址放在 data-src / data-url 等）
     let el = video;
     for (let i = 0; i < 6 && el; i++) {
       try {
@@ -88,23 +84,18 @@
     return [...new Set(out)];
   }
 
-  // ---------------- 判断页面是否"有视频"（不要求 video 已播放/可见） ----------------
-  // 很多站点未播放时 DOM 里没有 <video>，只有封面图 + 视频直链（data-src / href 等），
-  // 点击播放后才动态插入 <video>。这里把这些"视频线索"也算作检测到视频，
-  // 让左上角开关在视频未播放时就显示。
+  // ---------------- 判断页面是否"有视频" ----------------
   const VIDEO_ATTRS = ['href', 'src', 'data-src', 'data-url', 'data-video', 'data-media', 'data-source', 'poster'];
   function hasVideoSignal(videoList) {
     if (videoList && videoList.length > 0) return true;
-    // 0) 曾经检测到过 → 锁定常驻，后续扫描漏检也不隐藏
     if (lockedHasVideo) return true;
-    // 1) <source> 标签里的视频地址
+    if (anchors.size > 0) return true;
     try {
       const sources = document.querySelectorAll('source[src]');
       for (const s of sources) {
         if (isVideoUrl(s.getAttribute('src'))) { lockedHasVideo = true; return true; }
       }
     } catch (_) {}
-    // 2) 元素常见属性里的视频直链
     try {
       const els = document.querySelectorAll(
         'a[href], iframe[src], [data-src], [data-url], [data-video], [data-media], [data-source], [poster]'
@@ -117,7 +108,6 @@
         }
       }
     } catch (_) {}
-    // 3) 播放器/视频容器（封面卡片常见：class/id 含 video/player/play 且有实际尺寸）
     try {
       const holders = document.querySelectorAll(
         '[class*="video" i], [id*="video" i], [class*="player" i], [id*="player" i], ' +
@@ -128,7 +118,6 @@
         if (r.width >= 120 && r.height >= 80) { lockedHasVideo = true; return true; }
       }
     } catch (_) {}
-    // 4) 页面内嵌脚本/JSON 里的视频地址（只采样前 200KB，避免大页面卡顿）
     try {
       const html = document.body ? document.body.innerHTML.slice(0, 200000) : '';
       if (VIDEO_EXT.test(html)) { lockedHasVideo = true; return true; }
@@ -224,20 +213,33 @@
     });
   }
 
-  // ---------------- 下载主流程 ----------------
-  async function download(video) {
+  // ---------------- 下载主流程（按卡片锚点） ----------------
+  async function download(anchor) {
     try {
-      // 1) 优先：被点击 video 自身能拿到的真实直链（点哪个下哪个，最精确）
-      const direct = extractVideoUrls(video).filter(
+      const rec = anchors.get(anchor);
+      // 1) 该卡片 hover 时缓存的真实直链（点哪个卡片下哪个视频）
+      const cached = rec ? [...rec.urls].filter(
         (u) => /^https?:/i.test(u) && !/\.(m3u8|mpd)(\?|#|$)/i.test(u)
-      );
-      for (const u of direct) {
+      ) : [];
+      for (const u of cached) {
         const nm = nameFromUrl(u);
         const r = await requestDownload(u, nm);
         if (r && r.ok) { toast('已触发下载：' + nm); return; }
       }
-
-      // 2) 退回：猫抓已捕获的资源
+      // 2) 点击瞬间卡片内若正好有 video（正在 hover），现取一次
+      let v = null;
+      try { v = anchor.querySelector && anchor.querySelector('video'); } catch (_) {}
+      if (v) {
+        const direct = extractVideoUrls(v).filter(
+          (u) => /^https?:/i.test(u) && !/\.(m3u8|mpd)(\?|#|$)/i.test(u)
+        );
+        for (const u of direct) {
+          const nm = nameFromUrl(u);
+          const r = await requestDownload(u, nm);
+          if (r && r.ok) { toast('已触发下载：' + nm); return; }
+        }
+      }
+      // 3) 退回猫抓已捕获的资源
       const list = await getCaughtList();
       const vids = (list || []).filter((it) => {
         const u = it && (it.url || it.src || '');
@@ -256,7 +258,6 @@
         toast('下载失败：' + ((r && r.error) || '未知'));
         return;
       }
-      // 3) 多候选：弹面板让用户精确选择，避免下错
       toast('检测到 ' + vids.length + ' 个视频，请在右上角面板选择');
       showChoices(vids);
     } catch (e) {
@@ -264,15 +265,43 @@
     }
   }
 
-  // ---------------- 左上角总开关（默认关闭，检测到视频才显示） ----------------
+  // ---------------- 卡片锚点识别 ----------------
+  function isThumbBox(el) {
+    if (!el || el === document.body || el === document.documentElement) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 140 && r.width <= Math.min(900, window.innerWidth * 0.95) &&
+      r.height >= 90 && r.height <= Math.min(700, window.innerHeight * 0.85);
+  }
+  function anchorFromVideo(video) {
+    let el = video.parentElement;
+    for (let i = 0; i < 8 && el; i++) {
+      if (isThumbBox(el)) return el;
+      el = el.parentElement;
+    }
+    return null;
+  }
+  function anchorFromBadge(badge) {
+    let el = badge.parentElement;
+    for (let i = 0; i < 6 && el; i++) {
+      if (isThumbBox(el)) return el;
+      el = el.parentElement;
+    }
+    return null;
+  }
+  function cacheVideoUrls(anchor, video) {
+    const rec = anchors.get(anchor);
+    if (!rec) return;
+    extractVideoUrls(video).forEach((u) => rec.urls.add(u));
+  }
+
+  // ---------------- 左上角总开关 ----------------
   function updateToggleUI() {
     if (!toggleEl) return;
     toggleEl.textContent = enabled ? '⬇' : '⇩';
-    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v6';
+    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v7';
     toggleEl.style.background = enabled ? '#ff5a5f' : 'rgba(60,60,64,.72)';
     toggleEl.style.opacity = enabled ? '1' : '.7';
   }
-
   function ensureToggle() {
     if (toggleEl) return;
     toggleEl = document.createElement('button');
@@ -284,9 +313,6 @@
       'font:15px/28px system-ui,sans-serif;text-align:center;' +
       'cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.3);' +
       'display:none;user-select:none';
-    // 只拦按下，避免触发页面拖拽/选中。
-    // click 不在按钮自身拦截，改由 document 捕获阶段统一处理（最早拿到事件，
-    // 不会被页面复杂的事件代理层抢先 stop 掉导致"点了没反应"）。
     ['mousedown', 'pointerdown'].forEach((t) => {
       toggleEl.addEventListener(t, (e) => e.stopPropagation(), true);
     });
@@ -303,14 +329,13 @@
     (document.body || document.documentElement).appendChild(toggleEl);
   }
 
-  // ---------------- 按钮 ----------------
+  // ---------------- 卡片上的下载按钮 ----------------
   const BTN_LABEL = '下载';
-
-  function makeBtn(video) {
+  function makeBtn(anchor) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = BTN_LABEL;
-    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v6';
+    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v7';
     btn.style.cssText =
       'position:fixed;z-index:2147483647;background:#ff5a5f;color:#fff;border:none;' +
       'border-radius:6px;padding:4px 8px;font:12px/1.4 system-ui,sans-serif;' +
@@ -318,14 +343,13 @@
       'user-select:none';
     btn.addEventListener('mouseenter', () => { btn.style.opacity = '1'; });
     btn.addEventListener('mouseleave', () => { btn.style.opacity = '.85'; });
-    // 只拦按下，避免触发视频拖拽/选中；click 用 onclick 直接绑，最稳
     btn.addEventListener('mousedown', (e) => e.stopPropagation(), true);
     btn.addEventListener('pointerdown', (e) => e.stopPropagation(), true);
     btn.onclick = function (e) {
       e.preventDefault();
       e.stopPropagation();
       btn.textContent = '处理中…';
-      Promise.resolve(download(video)).finally(() => {
+      Promise.resolve(download(anchor)).finally(() => {
         setTimeout(() => { btn.textContent = BTN_LABEL; }, 800);
       });
     };
@@ -335,24 +359,22 @@
 
   function place() {
     const vw = window.innerWidth, vh = window.innerHeight;
-    buttons.forEach((btn, video) => {
-      if (!video.isConnected) { btn.remove(); buttons.delete(video); return; }
-      const r = video.getBoundingClientRect();
-      const visible = r.width >= 80 && r.height >= 50 &&
-        r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw &&
-        getComputedStyle(video).visibility !== 'hidden';
-      if (!visible) { btn.style.display = 'none'; return; }
-      const w = btn.offsetWidth || 64;
+    anchors.forEach((rec, anchor) => {
+      if (!anchor.isConnected) { rec.btn.remove(); anchors.delete(anchor); return; }
+      const r = anchor.getBoundingClientRect();
+      const visible = r.width > 0 && r.height > 0 &&
+        r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      if (!visible) { rec.btn.style.display = 'none'; return; }
+      const w = rec.btn.offsetWidth || 48;
       const left = Math.max(4, Math.min(vw - w - 4, r.right - w - CFG.offset));
       const top = Math.max(4, Math.min(vh - 28, r.top + CFG.offset));
-      btn.style.display = enabled ? 'block' : 'none';
-      btn.style.left = left + 'px';
-      btn.style.top = top + 'px';
+      rec.btn.style.display = enabled ? 'block' : 'none';
+      rec.btn.style.left = left + 'px';
+      rec.btn.style.top = top + 'px';
     });
   }
-
   function loop(ts) {
-    if (buttons.size === 0) { raf = 0; return; }
+    if (anchors.size === 0) { raf = 0; return; }
     if (ts - lastTick >= CFG.throttle) { lastTick = ts; place(); }
     raf = requestAnimationFrame(loop);
   }
@@ -368,29 +390,45 @@
       });
     }
   }
-
   function scan(deep) {
     const list = [];
     collect(document, list, deep);
-    list.forEach((v) => { if (!buttons.has(v)) buttons.set(v, makeBtn(v)); });
-    buttons.forEach((btn, v) => {
-      if (!v.isConnected) { btn.remove(); buttons.delete(v); }
+    // 1) hover 时出现的 video → 找到稳定卡片容器作为锚点，缓存地址
+    list.forEach((v) => {
+      const a = anchorFromVideo(v);
+      if (!a) return;
+      if (!anchors.has(a)) anchors.set(a, { btn: makeBtn(a), urls: new Set() });
+      cacheVideoUrls(a, v);
+      lockedHasVideo = true;
+      place();
     });
-    // 左上角总开关：一旦确认页面有视频就锁定常驻，后续漏检不再隐藏
-    if (list.length > 0) lockedHasVideo = true;
+    // 2) 静态时长 badge（如 "00:22"）→ 预建锚点，未 hover 也有按钮
+    try {
+      document.querySelectorAll('span,div,em,b,i,small,time,strong').forEach((el) => {
+        if (el.children.length) return;
+        const t = (el.textContent || '').trim();
+        if (!/^\d{1,2}:\d{2}$/.test(t)) return;
+        const a = anchorFromBadge(el);
+        if (a && !anchors.has(a)) {
+          anchors.set(a, { btn: makeBtn(a), urls: new Set() });
+          lockedHasVideo = true;
+        }
+      });
+    } catch (_) {}
+
+    // 3) 左上角开关显隐
     if (hasVideoSignal(list)) {
       ensureToggle();
       toggleEl.style.display = 'block';
     } else if (toggleEl) {
       toggleEl.style.display = 'none';
-      // 未确认有视频时才复位开启状态；锁定后不再复位
       if (!lockedHasVideo && enabled) { enabled = false; updateToggleUI(); }
     }
     place();
     ensureLoop();
   }
 
-  // 用猫抓的捕获结果做二次确认：DOM 检测不到但猫抓抓到视频时，也锁定显示开关
+  // 用猫抓结果二次确认：DOM 检测不到但猫抓抓到视频时，也锁定显示开关
   function confirmByCaught() {
     if (lockedHasVideo) return;
     getCaughtList().then((list) => {
@@ -404,7 +442,6 @@
       }
     });
   }
-
   function scheduleScan() {
     if (scanTimer) return;
     scanTimer = setTimeout(() => { scanTimer = 0; scan(true); }, 200);
@@ -418,7 +455,6 @@
     confirmByCaught();
     setInterval(() => { scan(true); confirmByCaught(); }, 2000);
   }
-
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init, { once: true });
   } else {
