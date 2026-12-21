@@ -87,6 +87,41 @@
     return [...new Set(out)];
   }
 
+  // ---------------- 判断页面是否"有视频"（不要求 video 已播放/可见） ----------------
+  // 很多站点未播放时 DOM 里没有 <video>，只有封面图 + 视频直链（data-src / href 等），
+  // 点击播放后才动态插入 <video>。这里把这些"视频线索"也算作检测到视频，
+  // 让左上角开关在视频未播放时就显示。
+  const VIDEO_ATTRS = ['href', 'src', 'data-src', 'data-url', 'data-video', 'data-media', 'data-source', 'poster'];
+  function hasVideoSignal(videoList) {
+    if (videoList && videoList.length > 0) return true;
+    // 1) <source> 标签里的视频地址
+    try {
+      const sources = document.querySelectorAll('source[src]');
+      for (const s of sources) {
+        if (isVideoUrl(s.getAttribute('src'))) return true;
+      }
+    } catch (_) {}
+    // 2) 元素常见属性里的视频直链
+    try {
+      const els = document.querySelectorAll(
+        'a[href], iframe[src], [data-src], [data-url], [data-video], [data-media], [data-source], [poster]'
+      );
+      for (const el of els) {
+        for (const attr of VIDEO_ATTRS) {
+          let v = null;
+          try { v = el.getAttribute(attr); } catch (_) { continue; }
+          if (v && isVideoUrl(v)) return true;
+        }
+      }
+    } catch (_) {}
+    // 3) 页面内嵌脚本/JSON 里的视频地址（只采样前 200KB，避免大页面卡顿）
+    try {
+      const html = document.body ? document.body.innerHTML.slice(0, 200000) : '';
+      if (VIDEO_EXT.test(html)) return true;
+    } catch (_) {}
+    return false;
+  }
+
   // ---------------- 取猫抓该页全部资源 ----------------
   function getCaughtList() {
     return new Promise((resolve) => {
@@ -219,7 +254,7 @@
   function updateToggleUI() {
     if (!toggleEl) return;
     toggleEl.textContent = enabled ? '⬇' : '⇩';
-    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v4';
+    toggleEl.title = (enabled ? '关闭' : '开启') + '一键下载（当前：' + (enabled ? '开启' : '关闭') + '）· v5';
     toggleEl.style.background = enabled ? '#ff5a5f' : 'rgba(60,60,64,.72)';
     toggleEl.style.opacity = enabled ? '1' : '.7';
   }
@@ -261,7 +296,7 @@
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = BTN_LABEL;
-    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v4';
+    btn.title = '下载当前视频（优先使用猫抓已抓到的资源）· v5';
     btn.style.cssText =
       'position:fixed;z-index:2147483647;background:#ff5a5f;color:#fff;border:none;' +
       'border-radius:6px;padding:4px 8px;font:12px/1.4 system-ui,sans-serif;' +
@@ -327,8 +362,8 @@
     buttons.forEach((btn, v) => {
       if (!v.isConnected) { btn.remove(); buttons.delete(v); }
     });
-    // 左上角总开关：仅当页面检测到 video 时显示，否则隐藏
-    if (list.length > 0) {
+    // 左上角总开关：检测到视频（含未播放的视频线索）就显示，否则隐藏
+    if (hasVideoSignal(list)) {
       ensureToggle();
       toggleEl.style.display = 'block';
     } else if (toggleEl) {
@@ -342,7 +377,7 @@
 
   function scheduleScan() {
     if (scanTimer) return;
-    scanTimer = setTimeout(() => { scanTimer = 0; scan(false); }, 200);
+    scanTimer = setTimeout(() => { scanTimer = 0; scan(true); }, 200);
   }
 
   // ---------------- 启动 ----------------
